@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Neon Nhịp</title>
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#050014;color:#fff;font-family:system-ui,sans-serif}
+canvas{display:block}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:16px;background:#050014}
+button{font-size:22px;padding:14px 36px;border:0;border-radius:40px;background:#0ff;color:#000}
+video{position:fixed;width:2px;height:2px;opacity:0}
+</style>
+</head>
+<body>
+<div id="menu">
+  <h1>Neon Nhịp</h1>
+  <p id="msg">Xoay ngang máy. Xanh: tay trái, cam: tay phải.<br>Chạm màn hình để đặt lại hướng.</p>
+  <button id="start">Bắt đầu</button>
+</div>
+<video id="cam" playsinline muted></video>
+
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+import {FilesetResolver, HandLandmarker} from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+const $ = id => document.getElementById(id);
+const video = $('cam'), BEAT = 0.6, SPEED = 4, TRAVEL = 2;
+const COLORS = [0x00ffff, 0xff8800];
+let renderer, scene, camera, stereo, stage, hud, ctx, landmarker;
+let orient = null, notes = [], nextBeat = 0, score = 0, combo = 0, lastVideo = -1;
+const blades = [];
+
+$('start').onclick = async () => {
+  const msg = $('msg');
+  try {
+    $('start').disabled = true;
+    // iOS chỉ cấp quyền cảm biến và âm thanh ngay sau thao tác chạm
+    ctx = new AudioContext();
+    ctx.resume();
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+      if (await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('Chưa cho phép cảm biến chuyển động');
+    }
+    addEventListener('deviceorientation', e => orient = e);
+    msg.textContent = 'Đang mở camera và tải mô hình tay…';
+    video.srcObject = await navigator.mediaDevices.getUserMedia({
+      video: {facingMode: 'environment', width: {ideal: 640}, height: {ideal: 480}}
+    });
+    await video.play();
+    const files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    landmarker = await HandLandmarker.createFromOptions(files, {
+      baseOptions: {
+        modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
+        delegate: 'GPU'
+      },
+      runningMode: 'VIDEO', numHands: 2
+    });
+    init();
+    $('menu').remove();
+  } catch (e) {
+    msg.textContent = 'Lỗi: ' + e.message;
+    $('start').disabled = false;
+  }
+};
+
+function init() {
+  renderer = new THREE.WebGLRenderer({antialias: true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  document.body.appendChild(renderer.domElement);
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x050014);
+  camera = new THREE.PerspectiveCamera(80, 1, 0.05, 50);
+  stereo = new THREE.StereoCamera();
+  stereo.eyeSep = 0.064;
+  stereo.aspect = 0.5;
+  stage = new THREE.Group();
+  scene.add(stage, new THREE.HemisphereLight(0xffffff, 0x222244, 2));
+
+  const ringGeo = new THREE.TorusGeometry(2, 0.01, 6, 48);
+  const ringMat = new THREE.MeshBasicMaterial({color: 0xaa44ff});
+  for (let i = 0; i < 10; i++) {
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.position.z = -2 - i * 1.2;
+    stage.add(ring);
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 512; canvas.height = 64;
+  const texture = new THREE.CanvasTexture(canvas);
+  hud = {canvas, texture, text: ''};
+  const board = new THREE.Mesh(new THREE.PlaneGeometry(1.6, 0.2),
+    new THREE.MeshBasicMaterial({map: texture, transparent: true}));
+  board.position.set(0, 0.8, -3);
+  stage.add(board);
+
+  for (const color of COLORS) {
+    const geo = new THREE.CylinderGeometry(0.012, 0.012, 0.7);
+    const mesh = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({color}));
+    mesh.visible = false;
+    scene.add(mesh);
+    blades.push({mesh, base: new THREE.Vector3(), tip: new THREE.Vector3(), prev: new THREE.Vector3(), speed: 0, seen: -9});
+  }
+
+  const resize = () => renderer.setSize(innerWidth, innerHeight);
+  addEventListener('resize', resize);
+  resize();
+  renderer.domElement.onclick = () => {
+    stage.rotation.y = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y;
+    ctx.resume();
+  };
+  nextBeat = ctx.currentTime + 3;
+  renderer.setAnimationLoop(loop);
+}
+
+// 3DoF: chuyển góc cảm biến thành hướng camera
+const zAxis = new THREE.Vector3(0, 0, 1);
+const fix = new THREE.Quaternion(-Math.SQRT1_2, 0, 0, Math.SQRT1_2);
+const spin = new THREE.Quaternion(), euler = new THREE.Euler();
+function updateHead() {
+  if (!orient || orient.alpha === null) return;
+  const r = THREE.MathUtils.degToRad;
+  euler.set(r(orient.beta), r(orient.alpha), -r(orient.gamma), 'YXZ');
+  const angle = screen.orientation?.angle ?? window.orientation ?? 0;
+  camera.quaternion.setFromEuler(euler).multiply(fix).multiply(spin.setFromAxisAngle(zAxis, -r(angle)));
+}
+
+function updateHands(now) {
+  if (video.currentTime === lastVideo) return;
+  lastVideo = video.currentTime;
+  const res = landmarker.detectForVideo(video, performance.now());
+  const w = video.videoWidth, h = video.videoHeight;
+  const f = 0.5 * Math.max(w, h) / Math.tan(THREE.MathUtils.degToRad(33));
+  res.landmarks.forEach((pts, i) => {
+    // Camera sau không lật gương nên nhãn trái/phải bị đảo
+    const b = blades[res.handednesses[i][0].categoryName === 'Left' ? 1 : 0];
+    const dx = (pts[9].x - pts[0].x) * w, dy = (pts[9].y - pts[0].y) * h;
+    const len = Math.max(Math.hypot(dx, dy), 1);
+    const z = THREE.MathUtils.clamp(f * 0.085 / len, 0.2, 0.8);
+    const hand = new THREE.Vector3((pts[9].x - 0.5) * w / f * z, -(pts[9].y - 0.5) * h / f * z, -z)
+      .applyQuaternion(camera.quaternion);
+    const dir = new THREE.Vector3(dx / len, -dy / len, -0.8).normalize().applyQuaternion(camera.quaternion);
+    const fresh = now - b.seen > 0.3;
+    const base = fresh ? hand : b.base.clone().lerp(hand, 0.6);
+    const tip = base.clone().addScaledVector(dir, 0.7);
+    b.speed = fresh ? 0 : tip.distanceTo(b.tip) / Math.max(now - b.seen, 0.016);
+    b.prev.copy(fresh ? tip : b.tip);
+    b.base.copy(base); b.tip.copy(tip); b.seen = now;
+    b.mesh.position.addVectors(base, tip).multiplyScalar(0.5);
+    b.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  });
+}
+
+function hits(b, p) {
+  const line = new THREE.Line3(), near = new THREE.Vector3();
+  return [0, 0.5, 1].some(t => {
+    line.set(b.base, b.prev.clone().lerp(b.tip, t));
+    return line.closestPointToPoint(p, true, near).distanceTo(p) < 0.15;
+  });
+}
+
+// Tiếng trống và bass tự tổng hợp, đúng lúc pha lê tới nơi
+function sound(time, freq, dur) {
+  const osc = ctx.createOscillator(), gain = ctx.createGain();
+  osc.frequency.setValueAtTime(freq, time);
+  osc.frequency.exponentialRampToValueAtTime(freq / 2, time + dur);
+  gain.gain.setValueAtTime(0.5, time);
+  gain.gain.exponentialRampToValueAtTime(0.001, time + dur);
+  osc.connect(gain).connect(ctx.destination);
+  osc.start(time);
+  osc.stop(time + dur);
+}
+
+const noteGeo = new THREE.IcosahedronGeometry(0.11);
+function spawn() {
+  const side = Math.random() < 0.5 ? 0 : 1;
+  const mesh = new THREE.Mesh(noteGeo, new THREE.MeshStandardMaterial({
+    color: COLORS[side], emissive: COLORS[side], emissiveIntensity: 0.3, flatShading: true
+  }));
+  mesh.position.set((side ? 0.25 : -0.25) + Math.random() * 0.2 - 0.1, -Math.random() * 0.35, -9);
+  stage.add(mesh);
+  notes.push({mesh, side, time: nextBeat});
+  sound(nextBeat, 140, 0.2);
+  sound(nextBeat, [110, 110, 131, 98][Math.round(nextBeat / BEAT) % 4], 0.45);
+  nextBeat += BEAT;
+}
+
+function loop() {
+  const now = ctx.currentTime;
+  updateHead();
+  updateHands(now);
+  if (nextBeat < now) nextBeat = now + TRAVEL;
+  if (now >= nextBeat - TRAVEL) spawn();
+
+  const p = new THREE.Vector3();
+  notes = notes.filter(n => {
+    n.mesh.position.z = -0.5 - (n.time - now) * SPEED;
+    n.mesh.rotation.y += 0.03;
+    n.mesh.getWorldPosition(p);
+    const b = blades[n.side];
+    const cut = now - b.seen < 0.2 && b.speed > 0.8 && hits(b, p);
+    if (cut) score += 100 + ++combo * 5;
+    else if (n.mesh.position.z <= 0.3) return true;
+    else combo = 0;
+    stage.remove(n.mesh);
+    n.mesh.material.dispose();
+    return false;
+  });
+  blades.forEach(b => b.mesh.visible = now - b.seen < 0.3);
+
+  const text = `Điểm ${score}   Combo ${combo}`;
+  if (text !== hud.text) {
+    const g = hud.canvas.getContext('2d');
+    g.clearRect(0, 0, 512, 64);
+    g.fillStyle = '#fff';
+    g.font = 'bold 40px system-ui';
+    g.textAlign = 'center';
+    g.fillText(hud.text = text, 256, 46);
+    hud.texture.needsUpdate = true;
+  }
+
+  camera.updateMatrixWorld();
+  stereo.update(camera);
+  const w = innerWidth / 2, h = innerHeight;
+  renderer.setScissorTest(true);
+  [stereo.cameraL, stereo.cameraR].forEach((eye, i) => {
+    renderer.setViewport(i * w, 0, w, h);
+    renderer.setScissor(i * w, 0, w, h);
+    renderer.render(scene, eye);
+  });
+}
+</script>
+</body>
+</html>
