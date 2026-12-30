@@ -17,11 +17,12 @@ video{position:fixed;width:2px;height:2px;opacity:0}
 </head>
 <body>
 <div id="menu">
-  <h1 style="margin:0">Neon Nhịp v4</h1>
+  <h1 style="margin:0">Neon Nhịp v5</h1>
   <p id="msg">Xoay ngang máy. Xanh: tay trái, cam: tay phải.<br>Chạm màn hình để đặt lại hướng.</p>
   <label>Nhạc (không chọn = nhạc có sẵn): <input id="song" type="file" accept="audio/*,.mp3,.m4a"></label>
   <label>Khoảng cách 2 ô <input id="sep" type="range" min="56" max="72" value="63"></label>
   <label>Cỡ hình <input id="size" type="range" min="70" max="100" value="92"></label>
+  <label>Camera <select id="lens"><option value="wide">0.5x (rộng, ít mất tay)</option><option value="main">1x (thường)</option></select></label>
   <button id="start">Bắt đầu</button>
 </div>
 <video id="cam" playsinline muted></video>
@@ -35,7 +36,7 @@ const video = $('cam'), BEAT = 0.6, SPEED = 4, TRAVEL = 2;
 const COLORS = [0x00ffff, 0xff8800];
 let renderer, scene, camera, stereo, stage, hud, ctx, landmarker;
 let orient = null, notes = [], score = 0, combo = 0, lives = 5, lastVideo = -1;
-let song = null, source = null, beats = [], next = 0, t0 = 0, over = '';
+let halfFov = 33, song = null, source = null, beats = [], next = 0, t0 = 0, over = '';
 const opts = {sep: 63, size: 92};
 for (const k in opts) {
   try { opts[k] = +localStorage.getItem('nn_' + k) || opts[k]; } catch {}
@@ -66,6 +67,18 @@ $('start').onclick = async () => {
       video: {facingMode: 'environment', width: {ideal: 640}, height: {ideal: 480}}
     });
     await video.play();
+    if ($('lens').value === 'wide') {
+      // Tên camera chỉ đọc được sau khi đã cho phép camera
+      const ultra = (await navigator.mediaDevices.enumerateDevices()).find(d => d.kind === 'videoinput' && /ultra|siêu rộng/i.test(d.label));
+      if (ultra) {
+        video.srcObject.getTracks().forEach(t => t.stop());
+        video.srcObject = await navigator.mediaDevices.getUserMedia({
+          video: {deviceId: {exact: ultra.deviceId}, width: {ideal: 640}, height: {ideal: 480}}
+        });
+        await video.play();
+        halfFov = 53;
+      } else alert('Safari không thấy camera 0.5x, đang dùng camera 1x');
+    }
     await ctx.resume();
     const files = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
     landmarker = await HandLandmarker.createFromOptions(files, {
@@ -73,7 +86,7 @@ $('start').onclick = async () => {
         modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
         delegate: 'GPU'
       },
-      runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4
+      runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: 0.3, minHandPresenceConfidence: 0.3, minTrackingConfidence: 0.3
     });
     init();
     $('menu').remove();
@@ -190,13 +203,13 @@ function updateHands(now) {
   lastVideo = video.currentTime;
   const res = landmarker.detectForVideo(video, performance.now());
   const w = video.videoWidth, h = video.videoHeight;
-  const f = 0.5 * Math.max(w, h) / Math.tan(THREE.MathUtils.degToRad(33));
+  const f = 0.5 * Math.max(w, h) / Math.tan(THREE.MathUtils.degToRad(halfFov));
   const dist = (p, q) => Math.hypot((p.x - q.x) * w, (p.y - q.y) * h);
   const hands = res.landmarks.slice(0, 2).sort((a, c) => a[9].x - c[9].x);
   // Giữ đúng tay: chọn cách ghép gần vị trí cũ nhất
   const cost = (pts, k) => {
     const o = blades[k];
-    return o.screen && now - o.seen < 0.5 ? Math.hypot(pts[9].x - o.screen.x, pts[9].y - o.screen.y)
+    return o.screen && now - o.seen < 1 ? Math.hypot(pts[9].x - o.screen.x, pts[9].y - o.screen.y)
       : ((pts[9].x < 0.5 ? 0 : 1) === k ? 0.3 : 0.6);
   };
   let sides = [0, 1];
@@ -204,7 +217,8 @@ function updateHands(now) {
   else if (hands.length === 2 && cost(hands[0], 1) + cost(hands[1], 0) < cost(hands[0], 0) + cost(hands[1], 1)) sides = [1, 0];
   hands.forEach((pts, i) => {
     const b = blades[sides[i]];
-    const fresh = now - b.seen > 0.4;
+    const fresh = now - b.seen > 1;
+    const gap = now - b.seen > 0.25;
     const dt = Math.max(now - b.seen, 0.016);
     if (fresh) { b.fp = {}; b.fd = {}; b.speed = 0; }
     b.screen = {x: pts[9].x, y: pts[9].y};
@@ -218,7 +232,8 @@ function updateHands(now) {
       .normalize().applyQuaternion(camera.quaternion);
     const tip = hand.clone().addScaledVector(dir, 0.7);
     if (!fresh) b.speed = tip.distanceTo(b.tip) / dt;
-    b.prev.copy(fresh ? tip : b.tip);
+    b.prev.copy(gap ? tip : b.tip);
+    if (gap) b.speed = 0;
     b.base.copy(hand); b.tip.copy(tip); b.seen = now;
     b.mesh.position.addVectors(hand, tip).multiplyScalar(0.5);
     b.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
@@ -291,7 +306,7 @@ function loop() {
     notes.forEach(n => stage.remove(n.mesh));
     notes = [];
   }
-  blades.forEach(b => b.mesh.visible = now - b.seen < 0.4);
+  blades.forEach(b => b.mesh.visible = now - b.seen < 1);
 
   const text = over ? `${over}! ${score} điểm. Chạm để chơi lại` : `Điểm ${score}  x${combo}  Mạng ${Math.max(lives, 0)}`;
   if (text !== hud.text) {
