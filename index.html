@@ -10,15 +10,18 @@
 <style>
 html,body{margin:0;height:100%;overflow:hidden;background:#050014;color:#fff;font-family:system-ui,sans-serif}
 canvas{display:block}
-#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:16px;background:#050014}
+#menu{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;text-align:center;padding:16px;background:#050014}
 button{font-size:22px;padding:14px 36px;border:0;border-radius:40px;background:#0ff;color:#000}
 video{position:fixed;width:2px;height:2px;opacity:0}
 </style>
 </head>
 <body>
 <div id="menu">
-  <h1>Neon Nhịp v3</h1>
+  <h1 style="margin:0">Neon Nhịp v4</h1>
   <p id="msg">Xoay ngang máy. Xanh: tay trái, cam: tay phải.<br>Chạm màn hình để đặt lại hướng.</p>
+  <label>Nhạc (không chọn = nhạc có sẵn): <input id="song" type="file" accept="audio/*,.mp3,.m4a"></label>
+  <label>Khoảng cách 2 ô <input id="sep" type="range" min="56" max="72" value="63"></label>
+  <label>Cỡ hình <input id="size" type="range" min="70" max="100" value="92"></label>
   <button id="start">Bắt đầu</button>
 </div>
 <video id="cam" playsinline muted></video>
@@ -31,7 +34,14 @@ const $ = id => document.getElementById(id);
 const video = $('cam'), BEAT = 0.6, SPEED = 4, TRAVEL = 2;
 const COLORS = [0x00ffff, 0xff8800];
 let renderer, scene, camera, stereo, stage, hud, ctx, landmarker;
-let orient = null, notes = [], nextBeat = 0, score = 0, combo = 0, lastVideo = -1;
+let orient = null, notes = [], score = 0, combo = 0, lives = 5, lastVideo = -1;
+let song = null, source = null, beats = [], next = 0, t0 = 0, over = '';
+const opts = {sep: 63, size: 92};
+for (const k in opts) {
+  try { opts[k] = +localStorage.getItem('nn_' + k) || opts[k]; } catch {}
+  $(k).value = opts[k];
+  $(k).oninput = e => { opts[k] = +e.target.value; try { localStorage.setItem('nn_' + k, opts[k]); } catch {} };
+}
 const blades = [];
 
 $('start').onclick = async () => {
@@ -46,6 +56,11 @@ $('start').onclick = async () => {
       if (await DeviceOrientationEvent.requestPermission() !== 'granted') throw new Error('Chưa cho phép cảm biến chuyển động');
     }
     addEventListener('deviceorientation', e => orient = e);
+    const file = $('song').files[0];
+    if (file) {
+      msg.textContent = 'Đang phân tích nhạc…';
+      song = await ctx.decodeAudioData(await file.arrayBuffer());
+    }
     msg.textContent = 'Đang mở camera và tải mô hình tay…';
     video.srcObject = await navigator.mediaDevices.getUserMedia({
       video: {facingMode: 'environment', width: {ideal: 640}, height: {ideal: 480}}
@@ -58,7 +73,7 @@ $('start').onclick = async () => {
         modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task',
         delegate: 'GPU'
       },
-      runningMode: 'VIDEO', numHands: 2
+      runningMode: 'VIDEO', numHands: 2, minHandDetectionConfidence: 0.4, minHandPresenceConfidence: 0.4, minTrackingConfidence: 0.4
     });
     init();
     $('menu').remove();
@@ -75,18 +90,16 @@ function init() {
   scene = new THREE.Scene();
   scene.background = new THREE.Color(0x050014);
   camera = new THREE.PerspectiveCamera(80, 1, 0.05, 50);
-  stereo = new THREE.StereoCamera();
-  stereo.eyeSep = 0.064;
-  stereo.aspect = 0.5;
+  stereo = [new THREE.PerspectiveCamera(75, 1, 0.05, 50), new THREE.PerspectiveCamera(75, 1, 0.05, 50)];
   stage = new THREE.Group();
   scene.add(stage, new THREE.HemisphereLight(0xffffff, 0x222244, 2));
 
-  const ringGeo = new THREE.TorusGeometry(2, 0.01, 6, 48);
-  const ringMat = new THREE.MeshBasicMaterial({color: 0xaa44ff});
-  for (let i = 0; i < 10; i++) {
-    const ring = new THREE.Mesh(ringGeo, ringMat);
-    ring.position.z = -2 - i * 1.2;
-    stage.add(ring);
+  const frameGeo = new THREE.EdgesGeometry(new THREE.PlaneGeometry(3, 2));
+  const frameMat = new THREE.LineBasicMaterial({color: 0x7733cc});
+  for (let i = 0; i < 8; i++) {
+    const frame = new THREE.LineSegments(frameGeo, frameMat);
+    frame.position.z = -2 - i * 1.5;
+    stage.add(frame);
   }
 
   const canvas = document.createElement('canvas');
@@ -106,19 +119,50 @@ function init() {
     blades.push({mesh, base: new THREE.Vector3(), tip: new THREE.Vector3(), prev: new THREE.Vector3(), speed: 0, seen: -9});
   }
 
-  const resize = () => {
-    renderer.setSize(innerWidth, innerHeight);
-    camera.aspect = innerWidth / innerHeight;
-    camera.updateProjectionMatrix();
-  };
+  const resize = () => renderer.setSize(innerWidth, innerHeight);
   addEventListener('resize', resize);
   resize();
   renderer.domElement.onclick = () => {
     stage.rotation.y = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y;
     ctx.resume();
+    if (over) startRound();
   };
-  nextBeat = ctx.currentTime + 3;
+  startRound();
   renderer.setAnimationLoop(loop);
+}
+
+// Tìm nhịp: chỗ âm lượng vọt lên so với đoạn xung quanh
+function findBeats(buffer) {
+  const data = buffer.getChannelData(0), n = 1024, energy = [], out = [];
+  for (let i = 0; i + n <= data.length; i += n) {
+    let e = 0;
+    for (let j = i; j < i + n; j++) e += data[j] * data[j];
+    energy.push(e / n);
+  }
+  let last = 0;
+  energy.forEach((e, i) => {
+    const around = energy.slice(Math.max(0, i - 43), i + 43);
+    const avg = around.reduce((a, c) => a + c, 0) / around.length;
+    const t = i * n / buffer.sampleRate;
+    // bài quá đều thì vẫn ra nốt sau tối đa 1,2 giây
+    if (t - last >= 0.5 && ((e > avg * 1.3 && e > 0.001) || (t - last > 1.2 && e > 0.001))) out.push(last = t);
+  });
+  return out;
+}
+
+function startRound() {
+  notes.forEach(n => stage.remove(n.mesh));
+  notes = []; score = 0; combo = 0; lives = 5; next = 0; over = '';
+  if (source) source.stop();
+  source = null;
+  t0 = ctx.currentTime + 3;
+  if (song) {
+    beats = beats.length ? beats : findBeats(song);
+    source = ctx.createBufferSource();
+    source.buffer = song;
+    source.connect(ctx.destination);
+    source.start(t0);
+  } else beats = Array.from({length: 150}, (_, i) => i * BEAT);
 }
 
 // 3DoF: chuyển góc cảm biến thành hướng camera
@@ -133,41 +177,50 @@ function updateHead() {
   camera.quaternion.setFromEuler(euler).multiply(fix).multiply(spin.setFromAxisAngle(zAxis, -r(angle)));
 }
 
+// Bộ lọc One Euro: đứng yên thì hết rung, vung nhanh thì không bị trễ
+function smooth(state, value, dt) {
+  if (!state.x) { state.x = value.clone(); state.v = new THREE.Vector3(); return state.x; }
+  const alpha = cut => 1 / (1 + 1 / (2 * Math.PI * cut * dt));
+  state.v.lerp(value.clone().sub(state.x).divideScalar(dt), alpha(1));
+  return state.x.lerp(value, alpha(1.5 + 6 * state.v.length()));
+}
+
 function updateHands(now) {
   if (video.currentTime === lastVideo) return;
   lastVideo = video.currentTime;
   const res = landmarker.detectForVideo(video, performance.now());
   const w = video.videoWidth, h = video.videoHeight;
   const f = 0.5 * Math.max(w, h) / Math.tan(THREE.MathUtils.degToRad(33));
-  const hands = [...res.landmarks].sort((a, c) => a[9].x - c[9].x);
+  const dist = (p, q) => Math.hypot((p.x - q.x) * w, (p.y - q.y) * h);
+  const hands = res.landmarks.slice(0, 2).sort((a, c) => a[9].x - c[9].x);
+  // Giữ đúng tay: chọn cách ghép gần vị trí cũ nhất
+  const cost = (pts, k) => {
+    const o = blades[k];
+    return o.screen && now - o.seen < 0.5 ? Math.hypot(pts[9].x - o.screen.x, pts[9].y - o.screen.y)
+      : ((pts[9].x < 0.5 ? 0 : 1) === k ? 0.3 : 0.6);
+  };
+  let sides = [0, 1];
+  if (hands.length === 1) sides = [cost(hands[0], 0) <= cost(hands[0], 1) ? 0 : 1];
+  else if (hands.length === 2 && cost(hands[0], 1) + cost(hands[1], 0) < cost(hands[0], 0) + cost(hands[1], 1)) sides = [1, 0];
   hands.forEach((pts, i) => {
-    // Hai tay: bên trái màn hình là kiếm xanh. Một tay: bám theo kiếm gần nhất
-    let side = i;
-    if (hands.length === 1) {
-      side = pts[9].x < 0.5 ? 0 : 1;
-      let best = 0.25;
-      blades.forEach((o, k) => {
-        if (now - o.seen > 0.3 || !o.screen) return;
-        const d = Math.hypot(pts[9].x - o.screen.x, pts[9].y - o.screen.y);
-        if (d < best) { best = d; side = k; }
-      });
-    }
-    const b = blades[side];
+    const b = blades[sides[i]];
+    const fresh = now - b.seen > 0.4;
+    const dt = Math.max(now - b.seen, 0.016);
+    if (fresh) { b.fp = {}; b.fd = {}; b.speed = 0; }
     b.screen = {x: pts[9].x, y: pts[9].y};
-    const dx = (pts[9].x - pts[0].x) * w, dy = (pts[9].y - pts[0].y) * h;
-    const len = Math.max(Math.hypot(dx, dy), 1);
-    const z = THREE.MathUtils.clamp(f * 0.085 / len, 0.2, 0.8);
-    const hand = new THREE.Vector3((pts[9].x - 0.5) * w / f * z, -(pts[9].y - 0.5) * h / f * z, -z)
-      .applyQuaternion(camera.quaternion);
-    const dir = new THREE.Vector3(dx / len, -dy / len, -0.8).normalize().applyQuaternion(camera.quaternion);
-    const fresh = now - b.seen > 0.3;
-    if (!fresh) dir.lerp(b.tip.clone().sub(b.base).normalize(), 0.6).normalize();
-    const base = fresh ? hand : b.base.clone().lerp(hand, 0.45);
-    const tip = base.clone().addScaledVector(dir, 0.7);
-    b.speed = fresh ? 0 : tip.distanceTo(b.tip) / Math.max(now - b.seen, 0.016);
+    // Lấy cả chiều dài và bề ngang lòng bàn tay để nghiêng tay ít bị sai độ sâu
+    const size = Math.max(dist(pts[0], pts[9]), dist(pts[5], pts[17]) * 1.3, 1);
+    const z = THREE.MathUtils.clamp(f * 0.085 / size, 0.2, 0.8);
+    const raw = new THREE.Vector3((pts[9].x - 0.5) * w / f * z, -(pts[9].y - 0.5) * h / f * z, -z);
+    const dx = (pts[9].x - pts[0].x) * w, dy = (pts[9].y - pts[0].y) * h, len = Math.max(Math.hypot(dx, dy), 1);
+    const hand = smooth(b.fp, raw, dt).clone().applyQuaternion(camera.quaternion);
+    const dir = smooth(b.fd, new THREE.Vector3(dx / len, -dy / len, -0.8), dt).clone()
+      .normalize().applyQuaternion(camera.quaternion);
+    const tip = hand.clone().addScaledVector(dir, 0.7);
+    if (!fresh) b.speed = tip.distanceTo(b.tip) / dt;
     b.prev.copy(fresh ? tip : b.tip);
-    b.base.copy(base); b.tip.copy(tip); b.seen = now;
-    b.mesh.position.addVectors(base, tip).multiplyScalar(0.5);
+    b.base.copy(hand); b.tip.copy(tip); b.seen = now;
+    b.mesh.position.addVectors(hand, tip).multiplyScalar(0.5);
     b.mesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
   });
 }
@@ -176,7 +229,7 @@ function hits(b, p) {
   const line = new THREE.Line3(), near = new THREE.Vector3();
   return [0, 0.5, 1].some(t => {
     line.set(b.base, b.prev.clone().lerp(b.tip, t));
-    return line.closestPointToPoint(p, true, near).distanceTo(p) < 0.15;
+    return line.closestPointToPoint(p, true, near).distanceTo(p) < 0.2;
   });
 }
 
@@ -192,7 +245,6 @@ function sound(time, freq, dur, type = 'triangle', vol = 0.5) {
   osc.stop(time + dur);
 }
 const TUNE = [440, 523, 659, 587, 494, 587, 784, 659];
-let step = 0;
 
 const noteGeo = new THREE.IcosahedronGeometry(0.11);
 function spawn() {
@@ -200,22 +252,19 @@ function spawn() {
   const mesh = new THREE.Mesh(noteGeo, new THREE.MeshStandardMaterial({
     color: COLORS[side], emissive: COLORS[side], emissiveIntensity: 0.3, flatShading: true
   }));
-  mesh.position.set((side ? 0.25 : -0.25) + Math.random() * 0.2 - 0.1, -Math.random() * 0.35, -9);
+  mesh.position.set((side ? 0.22 : -0.22) + Math.random() * 0.16 - 0.08, -0.05 - Math.random() * 0.25, -9);
   stage.add(mesh);
-  notes.push({mesh, side, time: nextBeat});
-  sound(nextBeat, 200, 0.12, 'square', 0.25);
-  sound(nextBeat, TUNE[step % 8], 0.4);
-  sound(nextBeat + BEAT / 2, TUNE[(step + 3) % 8] * 2, 0.15, 'triangle', 0.2);
-  step++;
-  nextBeat += BEAT;
+  const time = t0 + beats[next];
+  notes.push({mesh, side, time});
+  if (!song) sound(time, TUNE[next % 8], 0.4);
+  next++;
 }
 
 function loop() {
   const now = ctx.currentTime;
   updateHead();
   updateHands(now);
-  if (nextBeat < now) nextBeat = now + TRAVEL;
-  if (now >= nextBeat - TRAVEL) spawn();
+  if (!over && next < beats.length && t0 + beats[next] - TRAVEL <= now) spawn();
 
   const p = new THREE.Vector3();
   notes = notes.filter(n => {
@@ -223,34 +272,55 @@ function loop() {
     n.mesh.rotation.y += 0.03;
     n.mesh.getWorldPosition(p);
     const b = blades[n.side];
-    const cut = now - b.seen < 0.2 && b.speed > 0.8 && hits(b, p);
-    if (cut) score += 100 + ++combo * 5;
-    else if (n.mesh.position.z <= 0.3) return true;
-    else combo = 0;
+    if (now - b.seen < 0.25 && b.speed > 0.5 && hits(b, p)) {
+      score += 100 + ++combo * 5;
+      if (combo % 10 === 0) lives = Math.min(5, lives + 1);
+      sound(now, 180, 0.15, 'square', 0.6);
+      sound(now, 1320, 0.08);
+    } else if (n.mesh.position.z <= 0.3) return true;
+    else { combo = 0; lives--; sound(now, 90, 0.2, 'sawtooth', 0.3); }
     stage.remove(n.mesh);
     n.mesh.material.dispose();
     return false;
   });
-  blades.forEach(b => b.mesh.visible = now - b.seen < 0.3);
+  if (!over && lives <= 0) over = 'THUA';
+  else if (!over && next >= beats.length && !notes.length) over = 'XONG';
+  if (over && (source || notes.length)) {
+    if (source) source.stop();
+    source = null;
+    notes.forEach(n => stage.remove(n.mesh));
+    notes = [];
+  }
+  blades.forEach(b => b.mesh.visible = now - b.seen < 0.4);
 
-  const text = `Điểm ${score}   Combo ${combo}`;
+  const text = over ? `${over}! ${score} điểm. Chạm để chơi lại` : `Điểm ${score}  x${combo}  Mạng ${Math.max(lives, 0)}`;
   if (text !== hud.text) {
     const g = hud.canvas.getContext('2d');
     g.clearRect(0, 0, 512, 64);
     g.fillStyle = '#fff';
-    g.font = 'bold 40px system-ui';
+    g.font = `bold ${over ? 28 : 40}px system-ui`;
     g.textAlign = 'center';
     g.fillText(hud.text = text, 256, 46);
     hud.texture.needsUpdate = true;
   }
 
   camera.updateMatrixWorld();
-  stereo.update(camera);
-  const w = innerWidth / 2, h = innerHeight;
+  const sep = Math.min(opts.sep * 6.04, innerWidth * 0.5);
+  const box = Math.min(sep, innerWidth - sep) * opts.size / 100;
+  const height = Math.min(box, innerHeight);
+  renderer.setScissorTest(false);
+  renderer.setClearColor(0x000000);
+  renderer.setViewport(0, 0, innerWidth, innerHeight);
+  renderer.clear();
   renderer.setScissorTest(true);
-  [stereo.cameraL, stereo.cameraR].forEach((eye, i) => {
-    renderer.setViewport(i * w, 0, w, h);
-    renderer.setScissor(i * w, 0, w, h);
+  stereo.forEach((eye, i) => {
+    const x = innerWidth / 2 + (i ? sep : -sep) / 2 - box / 2, y = (innerHeight - height) / 2;
+    eye.aspect = box / height;
+    eye.updateProjectionMatrix();
+    eye.position.set(i ? 0.032 : -0.032, 0, 0).applyQuaternion(camera.quaternion);
+    eye.quaternion.copy(camera.quaternion);
+    renderer.setViewport(x, y, box, height);
+    renderer.setScissor(x, y, box, height);
     renderer.render(scene, eye);
   });
 }
